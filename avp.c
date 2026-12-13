@@ -1,16 +1,16 @@
 
 #define _DEFAULT_SOURCE
 
-#include <stdio.h>
 #include <archive.h>
 #include <archive_entry.h>
 #include <curl/curl.h>
 #include <dirent.h>
+#include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <errno.h>
 
 #define CONTROL_PATH "/avp/CONTROL"
 
@@ -60,17 +60,14 @@ int mkdir_p(const char *path)
     char buffer[1024];
     size_t len;
 
-    if (!path || strlen(path) >= sizeof(buffer))
-        return 1;
+    if (!path || strlen(path) >= sizeof(buffer)) return 1;
 
     snprintf(buffer, sizeof(buffer), "%s", path);
     len = strlen(buffer);
 
-    if (len == 0)
-        return 1;
+    if (len == 0) return 1;
 
-    if (buffer[len - 1] == '/')
-        buffer[len - 1] = '\0';
+    if (buffer[len - 1] == '/') buffer[len - 1] = '\0';
 
     for (char *p = buffer + 1; *p; p++)
     {
@@ -78,49 +75,39 @@ int mkdir_p(const char *path)
         {
             *p = '\0';
 
-            if (mkdir(buffer, 0755) != 0 && errno != EEXIST)
-                return 1;
+            if (mkdir(buffer, 0755) != 0 && errno != EEXIST) return 1;
 
             *p = '/';
         }
     }
 
-    if (mkdir(buffer, 0755) != 0 && errno != EEXIST)
-        return 1;
+    if (mkdir(buffer, 0755) != 0 && errno != EEXIST) return 1;
 
     return 0;
 }
 
 void cmpawr(char *key, char *val, Package *pkg)
 {
-    if (strcmp(key, "name") == 0)
-        snprintf(pkg->name, sizeof(pkg->name), "%s", val);
+    if (strcmp(key, "name") == 0) snprintf(pkg->name, sizeof(pkg->name), "%s", val);
 
-    if (strcmp(key, "description") == 0)
-        snprintf(pkg->description, sizeof(pkg->description), "%s", val);
+    if (strcmp(key, "description") == 0) snprintf(pkg->description, sizeof(pkg->description), "%s", val);
 
-    if (strcmp(key, "arch") == 0)
-        snprintf(pkg->arch, sizeof(pkg->arch), "%s", val);
+    if (strcmp(key, "arch") == 0 || strcmp(key, "architecture") == 0) snprintf(pkg->arch, sizeof(pkg->arch), "%s", val);
 
-    if (strcmp(key, "version") == 0)
-        snprintf(pkg->version, sizeof(pkg->version), "%s", val);
+    if (strcmp(key, "version") == 0) snprintf(pkg->version, sizeof(pkg->version), "%s", val);
 
-    if (strcmp(key, "depends") == 0)
-        snprintf(pkg->depends, sizeof(pkg->depends), "%s", val);
+    if (strcmp(key, "depends") == 0) snprintf(pkg->depends, sizeof(pkg->depends), "%s", val);
 
-    if (strcmp(key, "conflicts") == 0)
-        snprintf(pkg->conflicts, sizeof(pkg->conflicts), "%s", val);
+    if (strcmp(key, "conflicts") == 0) snprintf(pkg->conflicts, sizeof(pkg->conflicts), "%s", val);
 
-    if (strcmp(key, "maintainder") == 0)
-        snprintf(pkg->maintainder, sizeof(pkg->maintainder), "%s", val);
+    if (strcmp(key, "maintainder") == 0) snprintf(pkg->maintainder, sizeof(pkg->maintainder), "%s", val);
 }
 
 int parse_package(const char *control, Package *pkg)
 {
     FILE *file = fopen(control, "r");
 
-    if (!file)
-        return 0;
+    if (!file) return 0;
 
     memset(pkg, 0, sizeof(*pkg));
 
@@ -132,8 +119,7 @@ int parse_package(const char *control, Package *pkg)
 
         char *eq = strchr(line, '=');
 
-        if (!eq)
-            continue;
+        if (!eq) continue;
 
         *eq = '\0';
 
@@ -142,11 +128,7 @@ int parse_package(const char *control, Package *pkg)
 
     fclose(file);
 
-    if (!pkg->name[0] ||
-        !pkg->arch[0] ||
-        !pkg->version[0] ||
-        !pkg->maintainder[0])
-        return 0;
+    if (!pkg->name[0] || !pkg->arch[0] || !pkg->version[0] || !pkg->maintainder[0]) return 0;
 
     return 1;
 }
@@ -155,8 +137,7 @@ int validate_package(const char *folder, Package *pkg)
 {
     char control_file[512];
 
-    snprintf(control_file, sizeof(control_file),
-             "%s%s", folder, CONTROL_PATH);
+    snprintf(control_file, sizeof(control_file), "%s%s", folder, CONTROL_PATH);
 
     if (!file_exists(control_file))
     {
@@ -173,25 +154,17 @@ int validate_package(const char *folder, Package *pkg)
     return 0;
 }
 
-int add_to_archive(struct archive *a,
-                   const char *filename,
-                   const char *prefix)
+int add_to_archive(struct archive *a, const char *path, const char *archive_path)
 {
-    char path[1024];
-
-    snprintf(path, sizeof(path), "%s/%s", prefix, filename);
-
     struct stat st;
 
-    if (lstat(path, &st) != 0)
-        return 1;
+    if (lstat(path, &st) != 0) return 1;
 
     struct archive_entry *entry = archive_entry_new();
 
-    if (!entry)
-        return 1;
+    if (!entry) return 1;
 
-    archive_entry_set_pathname(entry, path);
+    archive_entry_set_pathname(entry, archive_path);
     archive_entry_set_size(entry, S_ISREG(st.st_mode) ? st.st_size : 0);
     archive_entry_set_filetype(entry, st.st_mode);
     archive_entry_set_perm(entry, st.st_mode & 07777);
@@ -235,18 +208,24 @@ int add_to_archive(struct archive *a,
     {
         DIR *dir = opendir(path);
 
-        if (!dir)
-            return 1;
+        if (!dir) return 1;
 
         struct dirent *dp;
 
         while ((dp = readdir(dir)) != NULL)
         {
-            if (strcmp(dp->d_name, ".") == 0 ||
-                strcmp(dp->d_name, "..") == 0)
-                continue;
+            if (strcmp(dp->d_name, ".") == 0 || strcmp(dp->d_name, "..") == 0) continue;
 
-            if (add_to_archive(a, dp->d_name, path) != 0)
+            char child_path[1024];
+            char child_archive_path[1024];
+
+            int path_len = snprintf(child_path, sizeof(child_path), "%s/%s", path, dp->d_name);
+            int archive_path_len = snprintf(child_archive_path, sizeof(child_archive_path), "%s/%s", archive_path, dp->d_name);
+
+            if (path_len < 0 || (size_t)path_len >= sizeof(child_path) ||
+                archive_path_len < 0 ||
+                (size_t)archive_path_len >= sizeof(child_archive_path) ||
+                add_to_archive(a, child_path, child_archive_path) != 0)
             {
                 closedir(dir);
                 return 1;
@@ -263,8 +242,7 @@ int create_tar(const char *outname, const char *dirname)
 {
     struct archive *a = archive_write_new();
 
-    if (!a)
-        return 1;
+    if (!a) return 1;
 
     archive_write_set_format_ustar(a);
 
@@ -289,12 +267,12 @@ int create_tar(const char *outname, const char *dirname)
 
     while ((dp = readdir(dir)) != NULL)
     {
-        if (strcmp(dp->d_name, ".") == 0 ||
-            strcmp(dp->d_name, "..") == 0)
-            continue;
+        if (strcmp(dp->d_name, ".") == 0 || strcmp(dp->d_name, "..") == 0) continue;
 
-        if (add_to_archive(a, dp->d_name, dirname) != 0)
-            failed = 1;
+        char path[1024];
+        int n = snprintf(path, sizeof(path), "%s/%s", dirname, dp->d_name);
+
+        if (n < 0 || (size_t)n >= sizeof(path) || add_to_archive(a, path, dp->d_name) != 0) failed = 1;
     }
 
     closedir(dir);
@@ -311,8 +289,7 @@ int extract_tar(const char *filename, const char *dest)
     struct archive *ext = archive_write_disk_new();
     struct archive_entry *entry;
 
-    if (!a || !ext)
-        return 1;
+    if (!a || !ext) return 1;
 
     int flags = ARCHIVE_EXTRACT_TIME |
                 ARCHIVE_EXTRACT_PERM |
@@ -385,8 +362,7 @@ int extract_tar(const char *filename, const char *dest)
 
             free(check);
 
-            if (failed)
-                break;
+            if (failed) break;
 
             int n = snprintf(fpath, sizeof(fpath), "%s/%s", dest, current);
 
@@ -441,8 +417,7 @@ int build_pkg(const char *foldername)
 {
     Package pkg;
 
-    if (validate_package(foldername, &pkg))
-        return 1;
+    if (validate_package(foldername, &pkg)) return 1;
 
     char outname[512];
 
@@ -457,8 +432,7 @@ int parse_repositorys(Repository *repository)
 {
     FILE *file = fopen(REPO_FILE, "r");
 
-    if (!file)
-        return -1;
+    if (!file) return -1;
 
     char line[1024];
     int count = 0;
@@ -468,22 +442,17 @@ int parse_repositorys(Repository *repository)
         char *saveptr;
         char *name = strtok_r(line, " \t\r\n", &saveptr);
 
-        if (!name || name[0] == '#')
-            continue;
+        if (!name || name[0] == '#') continue;
 
         char *url = strtok_r(NULL, " \t\r\n", &saveptr);
 
-        if (!url)
-            continue;
+        if (!url) continue;
 
-        if (count >= MAX_REPOSITORIES)
-            break;
+        if (count >= MAX_REPOSITORIES) break;
 
-        snprintf(repository[count].name,
-                 sizeof(repository[count].name), "%s", name);
+        snprintf(repository[count].name, sizeof(repository[count].name), "%s", name);
 
-        snprintf(repository[count].url,
-                 sizeof(repository[count].url), "%s", url);
+        snprintf(repository[count].url, sizeof(repository[count].url), "%s", url);
 
         count++;
     }
@@ -493,8 +462,7 @@ int parse_repositorys(Repository *repository)
     return count;
 }
 
-int download_sources(const char *url, const char *dest,
-                     char *reason, size_t reason_size)
+int download_sources(const char *url, const char *dest, char *reason, size_t reason_size)
 {
     char temporary[1024];
     char error[CURL_ERROR_SIZE] = {0};
@@ -511,8 +479,7 @@ int download_sources(const char *url, const char *dest,
 
     if (!file)
     {
-        snprintf(reason, reason_size, "Cannot create temporary file: %s",
-                 strerror(errno));
+        snprintf(reason, reason_size, "Cannot create temporary file: %s", strerror(errno));
         return 1;
     }
 
@@ -542,20 +509,12 @@ int download_sources(const char *url, const char *dest,
 
     curl_easy_cleanup(curl);
 
-    if (fclose(file) != 0)
-        res = CURLE_WRITE_ERROR;
+    if (fclose(file) != 0) res = CURLE_WRITE_ERROR;
 
     if (res != CURLE_OK || response != 200)
     {
-        if (response >= 400)
-        {
-            snprintf(reason, reason_size, "HTTP error: %ld", response);
-        }
-        else
-        {
-            snprintf(reason, reason_size, "%s",
-                     error[0] ? error : curl_easy_strerror(res));
-        }
+        if (response >= 400) snprintf(reason, reason_size, "HTTP error: %ld", response);
+        else snprintf(reason, reason_size, "%s", error[0] ? error : curl_easy_strerror(res));
 
         remove(temporary);
         return 1;
@@ -563,8 +522,7 @@ int download_sources(const char *url, const char *dest,
 
     if (rename(temporary, dest) != 0)
     {
-        snprintf(reason, reason_size, "Cannot update index: %s",
-                 strerror(errno));
+        snprintf(reason, reason_size, "Cannot update index: %s", strerror(errno));
         remove(temporary);
         return 1;
     }
@@ -648,9 +606,7 @@ int sync_repo(void)
             continue;
         }
 
-        int n = snprintf(url, sizeof(url), "%s%ssources.list",
-                         repo[i].url,
-                         repo[i].url[url_len - 1] == '/' ? "" : "/");
+        int n = snprintf(url, sizeof(url), "%s%ssources.list", repo[i].url, repo[i].url[url_len - 1] == '/' ? "" : "/");
 
         if (n < 0 || (size_t)n >= sizeof(url))
         {
@@ -660,8 +616,7 @@ int sync_repo(void)
             continue;
         }
 
-        snprintf(directory, sizeof(directory), "%s/%s",
-                 SYNC_FOLDER, repo[i].name);
+        snprintf(directory, sizeof(directory), "%s/%s", SYNC_FOLDER, repo[i].name);
 
         snprintf(dest, sizeof(dest), "%s/sources.list", directory);
 
@@ -694,8 +649,7 @@ int sync_repo(void)
 int add_repository(const char *repository, const char *name)
 {
     FILE *file = fopen(REPO_FILE, "a");
-    if (!file)
-        return 1;
+    if (!file) return 1;
     fprintf(file, "%s %s", name, repository);
     fclose(file);
     return 0;
@@ -704,8 +658,7 @@ int add_repository(const char *repository, const char *name)
 int remove_repository(const char *name)
 {
     FILE *file = fopen(REPO_FILE, "r");
-    if (!file)
-        return 1;
+    if (!file) return 1;
 
     FILE *tmp = fopen(REPO_FILE ".tmp", "w");
     if (!tmp)
@@ -718,18 +671,15 @@ int remove_repository(const char *name)
 
     while (fgets(line, sizeof(line), file))
     {
-        if (sscanf(line, "%255s", repo_name) != 1)
-            continue;
+        if (sscanf(line, "%255s", repo_name) != 1) continue;
 
-        if (strcmp(repo_name, name) != 0)
-            fputs(line, tmp);
+        if (strcmp(repo_name, name) != 0) fputs(line, tmp);
     }
 
     fclose(file);
     fclose(tmp);
 
-    if (rename(REPO_FILE ".tmp", REPO_FILE) != 0)
-        return 1;
+    if (rename(REPO_FILE ".tmp", REPO_FILE) != 0) return 1;
 
     return 0;
 }
@@ -739,8 +689,7 @@ int get_package(const char *repo, const char *name)
     Repository repos[MAX_REPOSITORIES];
     int count = parse_repositorys(repos);
 
-    if (count < 0)
-        return 1;
+    if (count < 0) return 1;
 
     for (int i = 0; i < count; i++)
     {
@@ -765,12 +714,115 @@ int get_package(const char *repo, const char *name)
     return 0;
 }
 
+int get_package_info(const char *name)
+{
+    DIR *repos = opendir(SYNC_FOLDER);
+
+    if (!repos)
+    {
+        perror("avp: i can't open " SYNC_FOLDER);
+        return 1;
+    }
+
+    struct dirent *repo;
+    int found = 0;
+
+    while ((repo = readdir(repos)) != NULL)
+    {
+        if (strcmp(repo->d_name, ".") == 0 ||
+            strcmp(repo->d_name, "..") == 0)
+            continue;
+
+        char path[1024];
+
+        int n = snprintf(path, sizeof(path), "%s/%s/sources.list", SYNC_FOLDER, repo->d_name);
+
+        if (n < 0 || (size_t)n >= sizeof(path))
+        {
+            fprintf(stderr, "avp: long path %s\n", repo->d_name);
+            continue;
+        }
+
+        FILE *file = fopen(path, "r");
+
+        if (!file)
+        {
+            fprintf(stderr, "avp: i cannot open %s\n", path);
+            continue;
+        }
+
+        char line[1024];
+
+        while (fgets(line, sizeof(line), file))
+        {
+            char *saveptr;
+            char *field = strtok_r(line, " \t\r\n", &saveptr);
+
+            if (!field || field[0] == '#') continue;
+
+            Package pkg = {0};
+            char current_key[MAX_LEN] = {0};
+            char current_value[MAX_PACKAGE] = {0};
+
+            do
+            {
+                char *eq = strchr(field, '=');
+
+                if (eq)
+                {
+                    if (current_key[0]) cmpawr(current_key, current_value, &pkg);
+
+                    *eq = '\0';
+                    snprintf(current_key, sizeof(current_key), "%s", field);
+                    snprintf(current_value, sizeof(current_value), "%s", eq + 1);
+                    continue;
+                }
+
+                size_t used = strlen(current_value);
+                if (used < sizeof(current_value) - 1) snprintf(current_value + used, sizeof(current_value) - used, "%s%s", used ? " " : "", field);
+            } while ((field = strtok_r(NULL, " \t\r\n", &saveptr)) != NULL);
+
+            if (current_key[0]) cmpawr(current_key, current_value, &pkg);
+
+            if (strcmp(pkg.name, name) == 0)
+            {
+                printf("Found in: %s\n", repo->d_name);
+                printf("Name: %s\n", pkg.name);
+                printf("Description: %s\n", pkg.description);
+                printf("Architecture: %s\n", pkg.arch);
+                printf("Version: %s\n", pkg.version);
+                printf("Depends: %s\n", pkg.depends[0] ? pkg.depends : "N/A");
+                printf("Conflicts: %s\n", pkg.conflicts);
+                printf("Maintainer: %s\n", pkg.maintainder);
+                found = 1;
+                break;
+            }
+        }
+
+        fclose(file);
+
+        if (found) break;
+    }
+
+    closedir(repos);
+
+    if (!found)
+    {
+        fprintf(stderr, "avp: package '%s' was not found in any repository\n", name);
+        return 1;
+    }
+
+    return 0;
+}
+
 void usage(void)
 {
     puts("avp [COMMAND] [ARGS...]");
     puts("    -b [FOLDER]   Build a package");
     puts("    -e [FILE]     Extract a package");
     puts("    -S            Sync all repositories");
+    puts("");
+    puts("    -ii [PKG]     Show package info and the repository containing it");
     puts("");
     puts("    --add-repo [NAME] [LINK]     Add a repository in avp");
     puts("    --del-repo [NAME]            Remove a repository in avp");
@@ -792,23 +844,19 @@ int main(int argc, const char *argv[])
     }
 
     const char *command = argv[1];
-    if (argc >= 3 && strcmp(command, "-b") == 0)
-        return build_pkg(argv[2]);
+    if (argc >= 3 && strcmp(command, "-b") == 0) return build_pkg(argv[2]);
 
-    if (argc >= 3 && strcmp(command, "-e") == 0)
-        return extract_tar(argv[2], ".");
+    if (argc >= 3 && strcmp(command, "-e") == 0) return extract_tar(argv[2], ".");
 
-    if (argc >= 4 && strcmp(command, "--add-repo") == 0)
-        return add_repository(argv[3], argv[2]);
+    if (argc >= 4 && strcmp(command, "--add-repo") == 0) return add_repository(argv[3], argv[2]);
 
-    if (argc >= 3 && strcmp(command, "--del-repo") == 0)
-        return remove_repository(argv[2]);
+    if (argc >= 3 && strcmp(command, "--del-repo") == 0) return remove_repository(argv[2]);
 
-    if (argc >= 4 && strcmp(command, "--get-pkg") == 0)
-        return get_package(argv[2], argv[3]);
+    if (argc >= 4 && strcmp(command, "--get-pkg") == 0) return get_package(argv[2], argv[3]);
 
-    if (strcmp(command, "-S") == 0)
-        return sync_repo();
+    if (strcmp(command, "-S") == 0) return sync_repo();
+
+    if (argc >= 3 && strcmp(command, "-ii") == 0) return get_package_info(argv[2]);
 
     usage();
     return 1;
