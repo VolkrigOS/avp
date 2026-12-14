@@ -17,10 +17,9 @@ if ! pkg-config --exists libarchive libcurl; then
 fi
 
 mkdir -p "$BUILD_ROOT"
-
 ARCHIVE_LIBS=$(pkg-config --static --libs libarchive)
+ARCHIVE_LIBDIR=$(pkg-config --variable=libdir libarchive)   # /usr/lib/x86_64-linux-gnu
 ARCHIVE_CFLAGS=$(pkg-config --cflags libarchive)
-ARCHIVE_LIBDIR=$(pkg-config --variable=libdir libarchive)
 
 link_static() {
     if [ -n "${1:-}" ]; then
@@ -38,7 +37,7 @@ link_static() {
         -O3 -flto -s ${CURL_LIBDIR:+-L"$CURL_LIBDIR"} \
         -L"$ARCHIVE_LIBDIR" $ARCHIVE_CFLAGS $CURL_CFLAGS \
         -Wl,--start-group $ARCHIVE_LIBS $CURL_LIBS -Wl,--end-group \
-        -lm -llzma -ldl -pthread
+        -lm -pthread
 }
 
 if link_static "" 2>"$BUILD_ROOT-system-link.log"; then

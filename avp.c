@@ -31,6 +31,7 @@
 #define MAX_LEN 256
 #define MAX_PACKAGE 2096
 #define MAX_REPOSITORIES 128
+#define MAX_INSTALL_DEPTH 128
 
 typedef struct
 {
@@ -815,6 +816,199 @@ int get_package_info(const char *name)
     return 0;
 }
 
+static int valid_package_name(const char *name)
+{
+    if (!name || !name[0]) return 0;
+
+    for (const char *p = name; *p; p++)
+    {
+        if (!((*p >= 'a' && *p <= 'z') ||
+              (*p >= 'A' && *p <= 'Z') ||
+              (*p >= '0' && *p <= '9') || *p == '_' || *p == '-' || *p == '+' || *p == '.'))
+            return 0;
+    }
+
+    return 1;
+}
+
+static int package_installed(const char *name)
+{
+    FILE *file = fopen(PACKAGES_LIST, "r");
+    if (!file) return 0;
+
+    char line[MAX_LEN];
+    int found = 0;
+    while (fgets(line, sizeof(line), file))
+    {
+        line[strcspn(line, "\r\n \t")] = '\0';
+        if (strcmp(line, name) == 0)
+        {
+            found = 1;
+            break;
+        }
+    }
+
+    fclose(file);
+    return found;
+}
+
+static int record_installed_package(const char *name)
+{
+    if (mkdir_p(ETC_AVP))
+    {
+        fprintf(stderr, "avp: cannot create %s: %s\n", ETC_AVP, strerror(errno));
+        return 1;
+    }
+
+    FILE *file = fopen(PACKAGES_LIST, "a");
+    if (!file)
+    {
+        fprintf(stderr, "avp: cannot update %s: %s\n", PACKAGES_LIST, strerror(errno));
+        return 1;
+    }
+
+    int failed = fprintf(file, "%s\n", name) < 0;
+    if (fclose(file) != 0) failed = 1;
+    return failed;
+}
+
+static void parse_index_line(char *line, Package *pkg)
+{
+    memset(pkg, 0, sizeof(*pkg));
+
+    char *saveptr;
+    char *field = strtok_r(line, " \t\r\n", &saveptr);
+    char key[MAX_LEN] = {0};
+    char value[MAX_PACKAGE] = {0};
+
+    while (field)
+    {
+        char *eq = strchr(field, '=');
+        if (eq)
+        {
+            if (key[0]) cmpawr(key, value, pkg);
+            *eq = '\0';
+            snprintf(key, sizeof(key), "%s", field);
+            snprintf(value, sizeof(value), "%s", eq + 1);
+        }
+        else if (key[0])
+        {
+            size_t used = strlen(value);
+            if (used < sizeof(value) - 1)
+                snprintf(value + used, sizeof(value) - used, "%s%s", used ? " " : "", field);
+        }
+        field = strtok_r(NULL, " \t\r\n", &saveptr);
+    }
+
+    if (key[0]) cmpawr(key, value, pkg);
+}
+
+static int find_package_repository(const char *name, char *repo_name, size_t repo_name_size, Package *pkg)
+{
+    Repository repos[MAX_REPOSITORIES];
+    int count = parse_repositorys(repos);
+    if (count < 0) return -1;
+
+    for (int i = 0; i < count; i++)
+    {
+        char index_path[1024];
+        int n = snprintf(index_path, sizeof(index_path), "%s/%s/sources.list", SYNC_FOLDER, repos[i].name);
+        if (n < 0 || (size_t)n >= sizeof(index_path)) continue;
+
+        FILE *index = fopen(index_path, "r");
+        if (!index) continue;
+
+        char line[4096];
+        while (fgets(line, sizeof(line), index))
+        {
+            if (line[0] == '#' || line[0] == '\n') continue;
+
+            Package candidate;
+            parse_index_line(line, &candidate);
+            if (strcmp(candidate.name, name) == 0)
+            {
+                fclose(index);
+                snprintf(repo_name, repo_name_size, "%s", repos[i].name);
+                *pkg = candidate;
+                return 1;
+            }
+        }
+
+        fclose(index);
+    }
+
+    return 0;
+}
+
+static int install_pkg_recursive(const char *name, char stack[][MAX_LEN], int depth)
+{
+    if (!valid_package_name(name))
+    {
+        fprintf(stderr, "avp: invalid package name '%s'\n", name ? name : "");
+        return 1;
+    }
+
+    if (package_installed(name)) return 0;
+
+    for (int i = 0; i < depth; i++)
+    {
+        if (strcmp(stack[i], name) == 0)
+        {
+            fprintf(stderr, "avp: dependency cycle detected at '%s'\n", name);
+            return 1;
+        }
+    }
+
+    if (depth >= MAX_INSTALL_DEPTH)
+    {
+        fprintf(stderr, "avp: dependency chain is too deep at '%s'\n", name);
+        return 1;
+    }
+
+    snprintf(stack[depth], MAX_LEN, "%s", name);
+
+    Package pkg;
+    char repo_name[MAX_LEN];
+    int found = find_package_repository(name, repo_name, sizeof(repo_name), &pkg);
+    if (found <= 0)
+    {
+        if (found < 0) fprintf(stderr, "avp: cannot read repository list\n");
+        else fprintf(stderr, "avp: package '%s' not found in synced repositories\n", name);
+        return 1;
+    }
+
+    char dependencies[MAX_PACKAGE];
+    snprintf(dependencies, sizeof(dependencies), "%s", pkg.depends);
+    char *saveptr;
+    char *dependency = strtok_r(dependencies, ", \t\r\n", &saveptr);
+    while (dependency)
+    {
+        if (!install_pkg_recursive(dependency, stack, depth + 1))
+        {
+            dependency = strtok_r(NULL, ", \t\r\n", &saveptr);
+            continue;
+        }
+
+        fprintf(stderr, "avp: failed to install dependency '%s' of '%s'\n", dependency, name);
+        return 1;
+    }
+
+    printf("Installing %s (from %s)...\n", name, repo_name);
+    if (get_package(repo_name, name) != 0) return 1;
+
+    char filename[MAX_LEN + 8];
+    snprintf(filename, sizeof(filename), "%s.avp", name);
+    if (extract_tar(filename, "/") != 0) return 1;
+
+    return record_installed_package(name);
+}
+
+int install_pkg(const char *name)
+{
+    char stack[MAX_INSTALL_DEPTH][MAX_LEN] = {{0}};
+    return install_pkg_recursive(name, stack, 0);
+}
+
 void usage(void)
 {
     puts("avp [COMMAND] [ARGS...]");
@@ -823,6 +1017,7 @@ void usage(void)
     puts("    -S            Sync all repositories");
     puts("");
     puts("    -ii [PKG]     Show package info and the repository containing it");
+    puts("    -i  [PKG]     Install a package and its dependencies");
     puts("");
     puts("    --add-repo [NAME] [LINK]     Add a repository in avp");
     puts("    --del-repo [NAME]            Remove a repository in avp");
@@ -857,6 +1052,8 @@ int main(int argc, const char *argv[])
     if (strcmp(command, "-S") == 0) return sync_repo();
 
     if (argc >= 3 && strcmp(command, "-ii") == 0) return get_package_info(argv[2]);
+
+    if (argc >= 3 && strcmp(command, "-i") == 0) return install_pkg(argv[2]);
 
     usage();
     return 1;
