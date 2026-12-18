@@ -6,6 +6,7 @@
 #include <curl/curl.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -295,7 +296,9 @@ int extract_tar(const char *filename, const char *dest)
     int flags = ARCHIVE_EXTRACT_TIME |
                 ARCHIVE_EXTRACT_PERM |
                 ARCHIVE_EXTRACT_ACL |
-                ARCHIVE_EXTRACT_FFLAGS;
+                ARCHIVE_EXTRACT_FFLAGS |
+                ARCHIVE_EXTRACT_SECURE_SYMLINKS |
+                ARCHIVE_EXTRACT_SECURE_NODOTDOT;
 
     archive_read_support_format_all(a);
     archive_read_support_filter_all(a);
@@ -872,6 +875,300 @@ static int record_installed_package(const char *name)
     return failed;
 }
 
+static int valid_relative_path(const char *path)
+{
+    if (!path || !path[0] || path[0] == '/') return 0;
+
+    const char *part = path;
+    for (const char *p = path;; p++)
+    {
+        if (*p == '\t' || *p == '\n' || *p == '\r') return 0;
+        if (*p == '/' || *p == '\0')
+        {
+            size_t len = (size_t)(p - part);
+            if (len == 0 || (len == 1 && part[0] == '.') ||
+                (len == 2 && part[0] == '.' && part[1] == '.')) return 0;
+            if (*p == '\0') break;
+            part = p + 1;
+        }
+    }
+
+    return 1;
+}
+
+static int create_package_manifest(const char *archive_name, const char *name)
+{
+    char package_dir[1024];
+    char manifest[1024];
+    int n = snprintf(package_dir, sizeof(package_dir), "%s/%s", PACKAGES_FOLDER, name);
+    if (n < 0 || (size_t)n >= sizeof(package_dir) || mkdir_p(package_dir)) return 1;
+    n = snprintf(manifest, sizeof(manifest), "%s/files.list", package_dir);
+    if (n < 0 || (size_t)n >= sizeof(manifest)) return 1;
+
+    FILE *out = fopen(manifest, "w");
+    if (!out) return 1;
+
+    struct archive *a = archive_read_new();
+    if (!a)
+    {
+        fclose(out);
+        return 1;
+    }
+
+    archive_read_support_format_all(a);
+    archive_read_support_filter_all(a);
+    if (archive_read_open_filename(a, archive_name, 10240) != ARCHIVE_OK)
+    {
+        fprintf(stderr, "avp: %s\n", archive_error_string(a));
+        archive_read_free(a);
+        fclose(out);
+        return 1;
+    }
+
+    struct archive_entry *entry;
+    int failed = 0;
+    int r;
+    while ((r = archive_read_next_header(a, &entry)) != ARCHIVE_EOF)
+    {
+        if (r < ARCHIVE_OK)
+        {
+            failed = 1;
+            break;
+        }
+
+        const char *path = archive_entry_pathname(entry);
+        char normalized_path[4096];
+        if (!path || snprintf(normalized_path, sizeof(normalized_path), "%s", path) >= (int)sizeof(normalized_path))
+        {
+            fprintf(stderr, "avp: invalid path in package\n");
+            failed = 1;
+            break;
+        }
+
+        size_t path_len = strlen(normalized_path);
+        if (archive_entry_filetype(entry) == AE_IFDIR && path_len > 0 && normalized_path[path_len - 1] == '/')
+            normalized_path[path_len - 1] = '\0';
+
+        if (!valid_relative_path(normalized_path))
+        {
+            fprintf(stderr, "avp: invalid path in package: %s\n", path ? path : "(null)");
+            failed = 1;
+            break;
+        }
+
+        char type = archive_entry_filetype(entry) == AE_IFDIR ? 'D' : 'F';
+        if (fprintf(out, "%c\t%s\n", type, normalized_path) < 0)
+        {
+            failed = 1;
+            break;
+        }
+
+        if (archive_read_data_skip(a) != ARCHIVE_OK)
+        {
+            failed = 1;
+            break;
+        }
+    }
+
+    if (r != ARCHIVE_EOF) failed = 1;
+    archive_read_close(a);
+    archive_read_free(a);
+    if (fclose(out) != 0) failed = 1;
+    return failed;
+}
+
+/* Open the parent directory without following symlinks, then unlink the leaf. */
+static int remove_root_path(const char *path, int is_directory)
+{
+    if (!valid_relative_path(path)) return 1;
+
+    int dirfd = open("/", O_RDONLY | O_DIRECTORY);
+    if (dirfd < 0) return 1;
+
+    char copy[4096];
+    if (snprintf(copy, sizeof(copy), "%s", path) >= (int)sizeof(copy))
+    {
+        close(dirfd);
+        return 1;
+    }
+
+    char *saveptr;
+    char *part = strtok_r(copy, "/", &saveptr);
+    char *next;
+    while (part && (next = strtok_r(NULL, "/", &saveptr)) != NULL)
+    {
+        int nextfd = openat(dirfd, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+        close(dirfd);
+        if (nextfd < 0)
+        {
+            if (errno == ENOENT) return 0;
+            return 1;
+        }
+        dirfd = nextfd;
+        part = next;
+    }
+
+    int flags = is_directory ? AT_REMOVEDIR : 0;
+    int result = unlinkat(dirfd, part, flags);
+    int saved_errno = errno;
+    close(dirfd);
+    if (result == 0 || saved_errno == ENOENT || (is_directory && saved_errno == ENOTEMPTY)) return 0;
+    errno = saved_errno;
+    return 1;
+}
+
+static int package_owns_path(const char *manifest, const char *path)
+{
+    FILE *file = fopen(manifest, "r");
+    if (!file) return 0;
+
+    char line[4096];
+    int found = 0;
+    while (fgets(line, sizeof(line), file))
+    {
+        char *entry_path = strchr(line, '\t');
+        if (!entry_path) continue;
+        entry_path++;
+        entry_path[strcspn(entry_path, "\r\n")] = '\0';
+        if (strcmp(entry_path, path) == 0)
+        {
+            found = 1;
+            break;
+        }
+    }
+
+    fclose(file);
+    return found;
+}
+
+static int path_owned_by_another_package(const char *package, const char *path)
+{
+    DIR *dir = opendir(PACKAGES_FOLDER);
+    if (!dir) return 0;
+
+    struct dirent *entry;
+    int found = 0;
+    while ((entry = readdir(dir)) != NULL)
+    {
+        if (entry->d_name[0] == '.' || strcmp(entry->d_name, package) == 0) continue;
+        char manifest[1024];
+        int n = snprintf(manifest, sizeof(manifest), "%s/%s/files.list", PACKAGES_FOLDER, entry->d_name);
+        if (n >= 0 && (size_t)n < sizeof(manifest) && package_owns_path(manifest, path))
+        {
+            found = 1;
+            break;
+        }
+    }
+
+    closedir(dir);
+    return found;
+}
+
+static int remove_package_record(const char *name)
+{
+    FILE *in = fopen(PACKAGES_LIST, "r");
+    if (!in) return errno == ENOENT ? 0 : 1;
+    FILE *out = fopen(PACKAGES_LIST ".tmp", "w");
+    if (!out)
+    {
+        fclose(in);
+        return 1;
+    }
+
+    char line[MAX_LEN];
+    int failed = 0;
+    while (fgets(line, sizeof(line), in))
+    {
+        char candidate[MAX_LEN];
+        snprintf(candidate, sizeof(candidate), "%s", line);
+        candidate[strcspn(candidate, "\r\n \t")] = '\0';
+        if (strcmp(candidate, name) != 0 && fputs(line, out) == EOF) failed = 1;
+    }
+
+    if (fclose(in) != 0) failed = 1;
+    if (fclose(out) != 0) failed = 1;
+    if (failed || rename(PACKAGES_LIST ".tmp", PACKAGES_LIST) != 0) return 1;
+    return 0;
+}
+
+static int remove_pkg(const char *name)
+{
+    if (!valid_package_name(name))
+    {
+        fprintf(stderr, "avp: invalid package name '%s'\n", name ? name : "");
+        return 1;
+    }
+
+    char manifest[1024];
+    int n = snprintf(manifest, sizeof(manifest), "%s/%s/files.list", PACKAGES_FOLDER, name);
+    if (n < 0 || (size_t)n >= sizeof(manifest) || !file_exists(manifest))
+    {
+        fprintf(stderr, "avp: no file manifest for '%s'; reinstall it before removing\n", name);
+        return 1;
+    }
+
+    FILE *file = fopen(manifest, "r");
+    if (!file) return 1;
+    char **lines = NULL;
+    size_t count = 0;
+    char line[4096];
+    int failed = 0;
+    while (fgets(line, sizeof(line), file))
+    {
+        char *copy = strdup(line);
+        if (!copy)
+        {
+            failed = 1;
+            break;
+        }
+        char **grown = realloc(lines, (count + 1) * sizeof(*lines));
+        if (!grown)
+        {
+            free(copy);
+            failed = 1;
+            break;
+        }
+        lines = grown;
+        lines[count++] = copy;
+    }
+    if (fclose(file) != 0) failed = 1;
+
+    for (size_t i = count; !failed && i > 0; i--)
+    {
+        char *entry = lines[i - 1];
+        char *path = strchr(entry, '\t');
+        if (!path) { failed = 1; break; }
+        *path++ = '\0';
+        path[strcspn(path, "\r\n")] = '\0';
+        int is_dir = entry[0] == 'D';
+        if (entry[0] != 'D' && entry[0] != 'F') { failed = 1; break; }
+        if (!is_dir && path_owned_by_another_package(name, path)) continue;
+        if (remove_root_path(path, is_dir))
+        {
+            fprintf(stderr, "avp: cannot remove /%s: %s\n", path, strerror(errno));
+            failed = 1;
+        }
+    }
+
+    for (size_t i = 0; i < count; i++) free(lines[i]);
+    free(lines);
+    if (failed) return 1;
+
+    if (remove_package_record(name) != 0)
+    {
+        fprintf(stderr, "avp: files removed, but could not update %s\n", PACKAGES_LIST);
+        return 1;
+    }
+
+    unlink(manifest);
+    char package_dir[1024];
+    n = snprintf(package_dir, sizeof(package_dir), "%s/%s", PACKAGES_FOLDER, name);
+    if (n >= 0 && (size_t)n < sizeof(package_dir)) rmdir(package_dir);
+
+    printf("Removed %s\n", name);
+    return 0;
+}
+
 static void parse_index_line(char *line, Package *pkg)
 {
     memset(pkg, 0, sizeof(*pkg));
@@ -998,6 +1295,11 @@ static int install_pkg_recursive(const char *name, char stack[][MAX_LEN], int de
 
     char filename[MAX_LEN + 8];
     snprintf(filename, sizeof(filename), "%s.avp", name);
+    if (create_package_manifest(filename, name) != 0)
+    {
+        fprintf(stderr, "avp: cannot create file manifest for '%s'\n", name);
+        return 1;
+    }
     if (extract_tar(filename, "/") != 0) return 1;
 
     return record_installed_package(name);
@@ -1018,6 +1320,7 @@ void usage(void)
     puts("");
     puts("    -ii [PKG]     Show package info and the repository containing it");
     puts("    -i  [PKG]     Install a package and its dependencies");
+    puts("    -r  [PKG]     Remove an installed package");
     puts("");
     puts("    --add-repo [NAME] [LINK]     Add a repository in avp");
     puts("    --del-repo [NAME]            Remove a repository in avp");
@@ -1054,6 +1357,8 @@ int main(int argc, const char *argv[])
     if (argc >= 3 && strcmp(command, "-ii") == 0) return get_package_info(argv[2]);
 
     if (argc >= 3 && strcmp(command, "-i") == 0) return install_pkg(argv[2]);
+
+    if (argc >= 3 && strcmp(command, "-r") == 0) return remove_pkg(argv[2]);
 
     usage();
     return 1;
